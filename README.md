@@ -4,6 +4,20 @@ A small message bar for the Windows desktop. Type a message, press Enter, and th
 
 This is an unofficial community project. It is not made or endorsed by Anthropic.
 
+![The message bar](images/bar.png)
+
+## Screenshots
+
+These use a sample conversation.
+
+**Chatting:** replies appear next to the bar, and follow-up questions continue the same chat.
+
+![A short chat about why cats purr](images/chat.png)
+
+**Asking first:** before a change or command, Claude shows what it wants to do and waits for you.
+
+![Claude asking to run a command that creates a folder, with Deny and Allow buttons](images/approval.png)
+
 ## Requirements
 
 - Windows 10 or 11
