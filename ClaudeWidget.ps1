@@ -90,7 +90,7 @@ $agentPrompt = "The user is talking to you through a small desktop chat widget o
             Margin="0,8,0,0" Padding="14,12,8,6" Visibility="Collapsed">
       <StackPanel>
         <RichTextBox x:Name="Chat" Background="Transparent" Foreground="White" BorderThickness="0" IsReadOnly="True"
-                     IsUndoEnabled="False" MaxHeight="300" VerticalScrollBarVisibility="Auto"/>
+                     IsUndoEnabled="False" IsDocumentEnabled="True" MaxHeight="300" VerticalScrollBarVisibility="Auto"/>
         <Border x:Name="Approval" CornerRadius="10" Background="#28E07B53" BorderBrush="#A0E07B53" BorderThickness="1"
                 Margin="0,8,6,0" Padding="10,8,6,6" Visibility="Collapsed">
           <StackPanel>
@@ -353,9 +353,22 @@ function Set-PartStyle($part, [string]$kind) {
 
 function Add-Part([string]$kind, [string]$text) {
     if ($kind -eq 'you') {
-        $label = New-Object System.Windows.Controls.TextBlock -Property @{ Text = $text; TextWrapping = 'Wrap'; FontSize = 13; Foreground = 'White' }
+        # A read-only text box, so the message can be selected and copied.
+        $label = New-Object System.Windows.Controls.TextBox -Property @{
+            Text = $text; TextWrapping = 'Wrap'; FontSize = 13; Foreground = 'White'; IsReadOnly = $true; Cursor = 'IBeam'
+            Background = 'Transparent'; BorderThickness = '0'; Padding = '0'; SelectionBrush = '#F0905F'
+        }
+        $copyItem = New-Object System.Windows.Controls.MenuItem -Property @{ Header = 'Copy'; Tag = $label }
+        $copyItem.Add_Click({
+            $copied = $(if ($this.Tag.SelectedText) { $this.Tag.SelectedText } else { $this.Tag.Text })
+            try { [System.Windows.Clipboard]::SetText($copied); $ui.Status.Text = 'Copied' } catch { $ui.Status.Text = 'Could not copy' }
+        })
+        $label.ContextMenu = New-Object System.Windows.Controls.ContextMenu
+        $null = $label.ContextMenu.Items.Add($copyItem)
+        # Let the mouse wheel scroll the chat when the pointer is over a bubble.
+        $label.Add_PreviewMouseWheel({ $_.Handled = $true; $ui.Chat.ScrollToVerticalOffset($ui.Chat.VerticalOffset - $_.Delta * 0.4) })
         $bubble = New-Object System.Windows.Controls.Border -Property @{
-            Child = $label; CornerRadius = '12'; Background = '#38FFFFFF'; Padding = '11,6,11,7'; HorizontalAlignment = 'Right'; MaxWidth = 340
+            Child = $label; CornerRadius = '12'; Background = '#38FFFFFF'; Padding = '9,6,9,7'; HorizontalAlignment = 'Right'; MaxWidth = 340
         }
         $top = $(if ($script:parts.Count) { 16 } else { 0 })
         $part = @{ Kind = $kind; Block = New-Object System.Windows.Documents.BlockUIContainer $bubble }
