@@ -89,8 +89,8 @@ $agentPrompt = "The user is talking to you through a small desktop chat widget o
     <Border x:Name="Panel" CornerRadius="16" Background="#D0101014" BorderBrush="#40FFFFFF" BorderThickness="1"
             Margin="0,8,0,0" Padding="14,12,8,6" Visibility="Collapsed">
       <StackPanel>
-        <TextBox x:Name="Chat" Background="Transparent" Foreground="White" BorderThickness="0" FontSize="14" IsReadOnly="True"
-                 TextWrapping="Wrap" MaxHeight="300" VerticalScrollBarVisibility="Auto"/>
+        <RichTextBox x:Name="Chat" Background="Transparent" Foreground="White" BorderThickness="0" IsReadOnly="True"
+                     IsUndoEnabled="False" MaxHeight="300" VerticalScrollBarVisibility="Auto"/>
         <Border x:Name="Approval" CornerRadius="10" Background="#28E07B53" BorderBrush="#A0E07B53" BorderThickness="1"
                 Margin="0,8,6,0" Padding="10,8,6,6" Visibility="Collapsed">
           <StackPanel>
@@ -269,7 +269,6 @@ $utf8 = New-Object System.Text.UTF8Encoding $false
 $script:claude = $null     # the running process and its pending reads
 $script:run = $null        # the reply in progress
 $script:sessionId = $null  # lets a restarted process continue the same chat
-$script:history = ''
 $script:lastReply = ''
 $script:approvals = New-Object System.Collections.ArrayList
 $script:idleSince = Get-Date
@@ -329,38 +328,123 @@ function Send-Json($message) {
     $stream.Flush()
 }
 
-function Show-Chat {
-    $ui.Chat.Text = $script:history + $(if ($script:run) { $script:run.Text } else { '' })
-    $ui.Chat.ScrollToEnd()
+# --- Showing the chat ---
+# Each entry is one block: "you" (a bubble), "claude" (the answer), "step" (an action or progress
+# note) or "note" (a message from the widget itself).
+$script:parts = New-Object System.Collections.ArrayList
+function Clear-Chat {
+    $script:parts.Clear()
+    $ui.Chat.Document = New-Object System.Windows.Documents.FlowDocument -Property @{ PagePadding = '0'; FontFamily = $window.FontFamily }
+}
+Clear-Chat
+
+function Set-PartStyle($part, [string]$kind) {
+    $part.Kind = $kind
+    $size, $color, $margin = $(switch ($kind) {
+        'claude' { 14, '#FFFFFF', '0,0,6,4' }
+        'step' { 12, '#90FFFFFF', '0,2,6,2' }
+        'note' { 12, '#FFB391', '0,4,6,4' }
+    })
+    $part.Block.FontSize = $size
+    $part.Block.LineHeight = $size * 1.4
+    $part.Block.Foreground = $color
+    $part.Block.Margin = $margin
 }
 
-function Start-Run {
-    $script:run = @{ Text = ''; StopAt = $null }
+function Add-Part([string]$kind, [string]$text) {
+    if ($kind -eq 'you') {
+        $label = New-Object System.Windows.Controls.TextBlock -Property @{ Text = $text; TextWrapping = 'Wrap'; FontSize = 13; Foreground = 'White' }
+        $bubble = New-Object System.Windows.Controls.Border -Property @{
+            Child = $label; CornerRadius = '12'; Background = '#38FFFFFF'; Padding = '11,6,11,7'; HorizontalAlignment = 'Right'; MaxWidth = 340
+        }
+        $top = $(if ($script:parts.Count) { 16 } else { 0 })
+        $part = @{ Kind = $kind; Block = New-Object System.Windows.Documents.BlockUIContainer $bubble }
+        $part.Block.Margin = "0,$top,6,8"
+    } else {
+        $run = New-Object System.Windows.Documents.Run $text
+        $part = @{ Block = New-Object System.Windows.Documents.Paragraph $run; Run = $run }
+        Set-PartStyle $part $kind
+    }
+    $ui.Chat.Document.Blocks.Add($part.Block)
+    $null = $script:parts.Add($part)
+    $part
+}
+
+# Start the answer: an orange label, then the text itself.
+function Start-Answer {
+    $star = New-Object System.Windows.Documents.Run ([string][char]0x273B + ' ') -Property @{ FontFamily = 'Segoe UI Symbol' }
+    $label = New-Object System.Windows.Documents.Paragraph $star
+    $label.Inlines.Add('Claude')
+    $label.FontSize = 12; $label.FontWeight = 'SemiBold'; $label.Foreground = '#F0905F'; $label.Margin = '0,8,0,3'
+    $ui.Chat.Document.Blocks.Add($label)
+    $script:run.Answer = Add-Part 'claude' ''
+    $script:run.Answer.Label = $label
+}
+
+# Show waiting text a few whole words at a time, so it flows instead of arriving in lumps.
+function Show-Pending([switch]$All) {
+    $text = $script:run.Pending
+    if (-not $script:run.Answer) { $text = $text.TrimStart() }
+    if (-not $text) { return }
+    $take = $text.Length
+    if (-not $All) {
+        $from = [math]::Min([math]::Max(4, [int]($text.Length / 8)), $text.Length - 1)
+        $end = $text.IndexOfAny([char[]]" `n", $from)
+        if ($end -ge 0) { $take = $end + 1 } elseif ($text.Length -lt 60 -and -not $script:run.Done) { return }
+    }
+    if (-not $script:run.Answer) { Start-Answer }
+    $script:run.Answer.Run.Text += $text.Substring(0, $take)
+    $script:run.Pending = $text.Substring($take)
+}
+
+# Text written before an action was a progress note, so dim it: only the final answer stays bright.
+function Add-Step([string]$text) {
+    Show-Pending -All
+    if ($script:run.Answer) {
+        $null = $ui.Chat.Document.Blocks.Remove($script:run.Answer.Label)
+        $script:run.Answer.Run.Text = $script:run.Answer.Run.Text.Trim()
+        Set-PartStyle $script:run.Answer 'step'
+        $script:run.Answer = $null
+    }
+    $null = Add-Part 'step' $text
+}
+
+# Keep the start of the answer in view, with the question above it when both fit.
+function Show-Chat {
+    if (-not $script:run -or $script:run.Scrolled) { return }
+    $ui.Chat.UpdateLayout()
+    if (-not $script:run.Answer) { $ui.Chat.ScrollToEnd(); return }
+    $forward = [System.Windows.Documents.LogicalDirection]::Forward
+    $top = $script:run.Answer.Label.ContentStart.GetCharacterRect($forward).Top
+    if ($script:run.Question) {
+        $question = $script:run.Question.Block.Child.TranslatePoint((New-Object System.Windows.Point 0, 0), $ui.Chat).Y
+        if ($top - $question -lt 150) { $top = $question }
+    }
+    if ([double]::IsInfinity($top) -or [double]::IsNaN($top)) { return }
+    $ui.Chat.ScrollToVerticalOffset([math]::Max(0, $ui.Chat.VerticalOffset + $top - 2))
+}
+
+function Start-Run($question) {
+    $script:run = @{ Question = $question; Answer = $null; Pending = ''; Scrolled = $false; StopAt = $null; Done = $false }
     $ui.Status.Text = 'Thinking...'
     $ui.Send.Content = [string][char]0xE71A
     $ui.Send.ToolTip = 'Stop'
-    $timer.Interval = [TimeSpan]::FromMilliseconds(60)
+    $timer.Interval = [TimeSpan]::FromMilliseconds(33)
     $timer.Start()
 }
 
 function Complete-Run([string]$status) {
-    $script:history += $script:run.Text
-    $script:run = $null
-    $script:idleSince = Get-Date
+    Show-Pending -All
     $script:approvals.Clear()
     Show-Approval
     Show-Chat
+    $script:run = $null
+    $script:idleSince = Get-Date
     $ui.Status.Text = $status
     $ui.Send.Content = [string][char]0xE724
     $ui.Send.ToolTip = 'Send'
     $timer.Interval = [TimeSpan]::FromMilliseconds(500)
 }
-
-function Add-RunText([string]$text) {
-    if ($script:run.Text) { $script:run.Text = $script:run.Text.TrimEnd() + "`n`n" }
-    $script:run.Text += $text
-}
-
 # --- Approvals ---
 function Get-Action([string]$tool, $details) {
     switch -Regex ($tool) {
@@ -397,7 +481,7 @@ function Send-Decision([bool]$allow) {
     $script:approvals.RemoveAt(0)
     $decision = $(if ($allow) { @{ behavior = 'allow' } } else { @{ behavior = 'deny'; message = 'The user denied this action. Do not try to do it another way; ask what they want instead.' } })
     Send-Json @{ type = 'control_response'; response = @{ subtype = 'success'; request_id = $request.request_id; response = $decision } }
-    if (-not $allow -and $script:run) { Add-RunText '(You denied that.)'; Show-Chat }
+    if (-not $allow -and $script:run) { Add-Step 'You denied that.'; Show-Chat }
     $ui.Status.Text = 'Working...'
     Show-Approval
 }
@@ -427,19 +511,21 @@ function Read-Event([string]$line) {
         $part = $message.event
         if ($part.type -eq 'message_start' -and -not $script:run) {
             # Claude picked up again by itself, for example when a background task finished.
-            if ($script:history) { $script:history += "`n`n" }
             Start-Run
         }
         if (-not $script:run) { return }
-        if ($part.type -eq 'content_block_start' -and $part.content_block.type -eq 'text') { Add-RunText '' ; $ui.Status.Text = 'Writing...' }
-        elseif ($part.type -eq 'content_block_delta' -and $part.delta.type -eq 'text_delta') { $script:run.Text += $part.delta.text }
+        if ($part.type -eq 'content_block_start' -and $part.content_block.type -eq 'text') {
+            if ($script:run.Answer -or $script:run.Pending) { $script:run.Pending = $script:run.Pending.TrimEnd() + "`n`n" }
+            $ui.Status.Text = 'Writing...'
+        }
+        elseif ($part.type -eq 'content_block_delta' -and $part.delta.type -eq 'text_delta') { $script:run.Pending += $part.delta.text }
     } elseif ($message.type -eq 'assistant' -and $script:run) {
         # List every action, including ones that did not need approval.
         foreach ($block in @($message.message.content | Where-Object { $_.type -eq 'tool_use' })) {
             $action = Get-Action $block.name $block.input
             $summary = ("$($action.Text)" -replace '\s+', ' ').Trim()
             if ($summary.Length -gt 90) { $summary = $summary.Substring(0, 90) + '...' }
-            Add-RunText "> $($block.name): $summary"
+            Add-Step "$($block.name): $summary"
             if ($script:approvals.Count -eq 0) { $ui.Status.Text = 'Working...' }
         }
     } elseif ($message.type -eq 'result') {
@@ -448,12 +534,13 @@ function Read-Event([string]$line) {
         if ($script:run.StopAt) { Complete-Run 'Stopped' }
         elseif ($message.is_error) {
             $reason = $(if ($message.result) { $message.result } else { "$($message.errors)" })
-            if ($reason -and -not $script:run.Text.EndsWith($reason)) { Add-RunText $reason }
+            Show-Pending -All
+            if ($reason -and -not ($script:run.Answer -and $script:run.Answer.Run.Text.EndsWith($reason))) { $null = Add-Part 'note' $reason }
             Complete-Run 'Something went wrong'
         } else {
             $script:lastReply = $message.result
-            if (-not $script:run.Text) { $script:run.Text = $message.result }
-            Complete-Run ''
+            if (-not $script:run.Answer -and -not $script:run.Pending) { $script:run.Pending = "$($message.result)" }
+            $script:run.Done = $true   # finishes once the waiting text has been shown
         }
     }
 }
@@ -469,7 +556,8 @@ function Update-Claude {
             if ($script:run) {
                 if ($script:run.StopAt) { Complete-Run 'Stopped' }
                 else {
-                    Add-RunText $(if ($reason) { $reason } else { 'Claude closed before finishing.' })
+                    Show-Pending -All
+                    $null = Add-Part 'note' $(if ($reason) { $reason } else { 'Claude closed before finishing.' })
                     Complete-Run 'Something went wrong'
                 }
             }
@@ -479,7 +567,11 @@ function Update-Claude {
         try { Read-Event $line } catch { $ui.Status.Text = "$($_.Exception.Message)" }
         $changed = $true
     }
-    if ($changed -and $script:run) { Show-Chat }
+    if ($script:run -and ($changed -or $script:run.Pending -or $script:run.Done)) {
+        Show-Pending
+        Show-Chat
+        if ($script:run.Done -and -not $script:run.Pending.Trim()) { Complete-Run '' }
+    }
     if ($script:run -and $script:run.StopAt -and (Get-Date) -gt $script:run.StopAt) {
         Stop-Claude
         Complete-Run 'Stopped'
@@ -490,6 +582,7 @@ function Update-Claude {
 
 function Stop-Message {
     if (-not $script:run -or $script:run.StopAt) { return }
+    if ($script:run.Done) { Complete-Run ''; return }
     $script:run.StopAt = (Get-Date).AddSeconds(4)   # force it after this
     $script:approvals.Clear()
     Show-Approval
@@ -505,9 +598,7 @@ function Send-Prompt {
         if ($script:claude -and ($script:restart -or $script:claude.Process.HasExited)) { Stop-Claude }
         if (-not $script:claude) { Start-Claude }
         Send-Json @{ type = 'user'; message = @{ role = 'user'; content = $text } }
-        if ($script:history) { $script:history += "`n`n" }
-        $script:history += "You: $text`n`n"
-        Start-Run
+        Start-Run (Add-Part 'you' $text)
         $ui.Panel.Visibility = 'Visible'
         Show-Chat
         $ui.Prompt.Clear()
@@ -542,17 +633,21 @@ $ui.Copy.Add_Click({
 $ui.NewChat.Add_Click({
     if ($script:run) { Stop-Claude; Complete-Run '' } else { Stop-Claude }
     $script:sessionId = $null
-    $script:history = $script:lastReply = $ui.Chat.Text = ''
+    $script:lastReply = ''
+    Clear-Chat
     $ui.Panel.Visibility = 'Collapsed'
     $null = $ui.Prompt.Focus()
 })
 $ui.Allow.Add_Click({ try { Send-Decision $true } catch { $ui.Status.Text = "$($_.Exception.Message)" } })
 $ui.Deny.Add_Click({ try { Send-Decision $false } catch { $ui.Status.Text = "$($_.Exception.Message)" } })
 $ui.Prompt.Add_GotKeyboardFocus({ if ($script:run) { $ui.Panel.Visibility = 'Visible' } })
+# Once you scroll, stop moving the view until the next message.
+$ui.Chat.Add_PreviewMouseWheel({ if ($script:run) { $script:run.Scrolled = $true } })
+$ui.Chat.AddHandler([System.Windows.Controls.Primitives.Thumb]::DragStartedEvent, [System.Windows.Controls.Primitives.DragStartedEventHandler]{ if ($script:run) { $script:run.Scrolled = $true } })
 $ui.Hide.Add_Click({ $ui.Panel.Visibility = 'Collapsed' })
 function Switch-Chat {
     if ($ui.Panel.Visibility -eq 'Visible') { $ui.Panel.Visibility = 'Collapsed'; return }
-    if ($ui.Chat.Text) { $ui.Panel.Visibility = 'Visible'; $ui.Chat.ScrollToEnd() }
+    if ($script:parts.Count) { $ui.Panel.Visibility = 'Visible' }
     $null = $window.Activate()
     $null = $ui.Prompt.Focus()
 }
@@ -572,7 +667,7 @@ Update-Handle
 # --- Menu ---
 $menu = New-Object System.Windows.Controls.ContextMenu
 $showItem = New-Object System.Windows.Controls.MenuItem -Property @{ Header = 'Show chat' }
-$showItem.Add_Click({ if ($ui.Chat.Text) { $ui.Panel.Visibility = 'Visible' } })
+$showItem.Add_Click({ if ($script:parts.Count) { $ui.Panel.Visibility = 'Visible' } })
 $accessItem = New-Object System.Windows.Controls.MenuItem -Property @{ Header = 'Access' }
 foreach ($option in @('Full, ask first', 'ask'), @('Full, auto mode', 'auto'), @('Chat and web only', 'chat')) {
     $choice = New-Object System.Windows.Controls.MenuItem -Property @{ Header = $option[0]; Tag = $option[1]; IsChecked = ($option[1] -eq $script:access) }
